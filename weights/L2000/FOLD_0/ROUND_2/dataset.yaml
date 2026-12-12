@@ -1,0 +1,8 @@
+names:
+- cars-br
+- cars-me
+- motorcycles-br
+- motorcycles-me
+nc: 4
+train: C:\artigos\cotb2027\active_learning_workspace\exp_init_2000\fold_0\round_2\temp_train\images
+val: C:\artigos\cotb2027\active_learning_workspace\exp_init_2000\fold_0\temp_val\images
