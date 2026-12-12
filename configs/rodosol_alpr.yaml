@@ -1,0 +1,13 @@
+# RodoSol-ALPR Dataset Configuration for YOLOv11
+# Dataset reference: Laroca et al. (VISAPP 2022)
+
+path: ./data/rodosol_alpr  # Update to your local dataset directory
+train: images/train
+val: images/val
+
+nc: 4
+names:
+  0: cars-me
+  1: cars-br
+  2: motorcycle-me
+  3: motorcycle-br
