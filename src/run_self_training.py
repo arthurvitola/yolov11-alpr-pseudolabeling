@@ -1,7 +1,8 @@
-
+import argparse
 import os
 import shutil
 import time
+from pathlib import Path
 
 import pandas as pd
 import psutil
@@ -14,47 +15,61 @@ try:
     process = psutil.Process()
     process.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
 except Exception as error:
-    print(
-        f"[WARNING] Could not change process priority: {error}"
-    )
+    print(f"[WARNING] Could not change process priority: {error}")
 
 
 # ================= GENERAL CONFIGURATION =================
-METADATA_CSV = r"C:\artigos\cotb2027\dataset_yolo\dataset_metadata.csv"
-BASE_WORK_DIR = r"C:\artigos\cotb2027\active_learning_workspace"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DATA_ROOT = REPO_ROOT / "data" / "rodosol_alpr"
+DEFAULT_SPLITS_CSV = REPO_ROOT / "splits" / "dataset_splits_3fold.csv"
+DEFAULT_WORK_DIR = REPO_ROOT / "workspace"
 
 EXPERIMENT_SIZES = [500, 1000, 2000, 4000, 8000]
 K_FOLDS = 3
 MAX_ROUNDS = 3
 CONF_THRESHOLD = 0.90
 EPOCHS_PER_ROUND = 20
+BATCH_SIZE = 8
+RANDOM_SEED = 42
 
-os.makedirs(BASE_WORK_DIR, exist_ok=True)
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Iterative Pseudo-Labeling on YOLOv11n for ALPR"
+    )
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=DEFAULT_DATA_ROOT,
+        help="Path to the RodoSol-ALPR dataset root directory",
+    )
+    parser.add_argument(
+        "--splits",
+        type=Path,
+        default=DEFAULT_SPLITS_CSV,
+        help="Path to the deterministic 3-fold splits CSV file",
+    )
+    parser.add_argument(
+        "--work-dir",
+        type=Path,
+        default=DEFAULT_WORK_DIR,
+        help="Output directory for experiment runs and logs",
+    )
+    return parser.parse_args()
 
 
-def setup_yaml(
-    yaml_path: str,
-    train_dir: str,
-    val_dir: str
-) -> None:
-    """
-    Creates the YAML configuration file for the YOLO dataset.
-
-    Args:
-        yaml_path: Destination path of the YAML configuration file.
-        train_dir: Directory containing training images.
-        val_dir: Directory containing validation images.
-    """
+def setup_yaml(yaml_path: str, train_dir: str, val_dir: str) -> None:
+    """Creates the YAML configuration file for the YOLO dataset."""
     data = {
         "train": train_dir,
         "val": val_dir,
         "nc": 4,
         "names": [
-            "cars-br",
             "cars-me",
-            "motorcycles-br",
-            "motorcycles-me"
-        ]
+            "cars-br",
+            "motorcycle-me",
+            "motorcycle-br",
+        ],
     }
 
     with open(yaml_path, "w", encoding="utf-8") as file:
@@ -65,17 +80,9 @@ def export_subset(
     df_subset: pd.DataFrame,
     dest_images: str,
     dest_labels: str,
-    write_pseudo: bool = False
+    write_pseudo: bool = False,
 ) -> None:
-    """
-    Exports a dataset subset using hard links or file copies.
-
-    Args:
-        df_subset: DataFrame containing the selected dataset samples.
-        dest_images: Destination directory for images.
-        dest_labels: Destination directory for YOLO annotations.
-        write_pseudo: Whether to use pseudo-labels when available.
-    """
+    """Exports a dataset subset using hard links or file copies."""
     os.makedirs(dest_images, exist_ok=True)
     os.makedirs(dest_labels, exist_ok=True)
 
@@ -104,232 +111,130 @@ def export_subset(
         with open(
             os.path.join(dest_labels, label_name),
             "w",
-            encoding="utf-8"
+            encoding="utf-8",
         ) as file:
             file.write(str(annotation) + "\n")
 
 
 def run_single_experiment(
     initial_size: int,
-    df_all: pd.DataFrame
+    df_all: pd.DataFrame,
+    base_work_dir: str,
 ) -> pd.DataFrame:
-    """
-    Executes a single experiment across all cross-validation folds.
-
-    Args:
-        initial_size: Initial number of labeled training samples.
-        df_all: DataFrame containing the complete dataset metadata.
-
-    Returns:
-        DataFrame containing the experiment results.
-    """
+    """Executes a single experiment across all cross-validation folds."""
     print("\n=======================================================")
-    print(
-        f"   STARTING EXPERIMENT: INITIAL_TRAIN_SIZE = {initial_size}"
-    )
+    print(f"   STARTING EXPERIMENT: INITIAL_TRAIN_SIZE = {initial_size}")
     print("=======================================================\n")
 
-    exp_dir = os.path.join(
-        BASE_WORK_DIR,
-        f"exp_init_{initial_size}"
-    )
+    exp_dir = os.path.join(base_work_dir, f"exp_init_{initial_size}")
     os.makedirs(exp_dir, exist_ok=True)
 
-    csv_exp_path = os.path.join(
-        exp_dir,
-        f"results_init_{initial_size}.csv"
-    )
-
+    csv_exp_path = os.path.join(exp_dir, f"results_init_{initial_size}.csv")
     results_log = []
 
     start_time = time.time()
     rounds_executed = 0
 
     for fold in range(K_FOLDS):
-        print(
-            f"\n>>>> [INIT {initial_size}] "
-            f"FOLD {fold + 1}/{K_FOLDS} <<<<"
-        )
+        print(f"\n>>>> [INIT {initial_size}] FOLD {fold + 1}/{K_FOLDS} <<<<")
 
         df_val = df_all[df_all["fold"] == fold].copy()
-
         df_train_pool = (
             df_all[df_all["fold"] != fold]
-            .copy()
-        )
-
-        df_train_pool = (
-            df_train_pool.sample(
-                frac=1,
-                random_state=42
-            )
+            .sample(frac=1, random_state=RANDOM_SEED)
             .reset_index(drop=True)
         )
 
-        # Adjust the requested quantity if the available pool is smaller.
-        actual_init_size = min(
-            initial_size,
-            len(df_train_pool)
-        )
-
+        actual_init_size = min(initial_size, len(df_train_pool))
         labeled_pool = (
-            df_train_pool.iloc[:actual_init_size]
-            .copy()
-            .reset_index(drop=True)
+            df_train_pool.iloc[:actual_init_size].copy().reset_index(drop=True)
         )
-
         unlabeled_pool = (
-            df_train_pool.iloc[actual_init_size:]
-            .copy()
-            .reset_index(drop=True)
+            df_train_pool.iloc[actual_init_size:].copy().reset_index(drop=True)
         )
-
         unlabeled_pool["pseudo_label"] = None
 
-        fold_dir = os.path.join(
-            exp_dir,
-            f"fold_{fold}"
-        )
+        fold_dir = os.path.join(exp_dir, f"fold_{fold}")
 
-        # Temporary validation directory structure.
-        temp_val_dir = os.path.join(
-            fold_dir,
-            "temp_val"
-        )
-
-        val_img_dir = os.path.join(
-            temp_val_dir,
-            "images"
-        )
-
-        val_lbl_dir = os.path.join(
-            temp_val_dir,
-            "labels"
-        )
-
-        export_subset(
-            df_val,
-            val_img_dir,
-            val_lbl_dir
-        )
+        # Temporary validation directory structure
+        temp_val_dir = os.path.join(fold_dir, "temp_val")
+        val_img_dir = os.path.join(temp_val_dir, "images")
+        val_lbl_dir = os.path.join(temp_val_dir, "labels")
+        export_subset(df_val, val_img_dir, val_lbl_dir)
 
         for round_idx in range(MAX_ROUNDS):
             rounds_executed += 1
 
             print(
-                f"\n--- [Init {initial_size}] "
-                f"Fold {fold} | Round {round_idx} | "
+                f"\n--- [Init {initial_size}] Fold {fold} | Round {round_idx} | "
                 f"Training: {len(labeled_pool)} images ---"
             )
 
-            round_dir = os.path.join(
-                fold_dir,
-                f"round_{round_idx}"
-            )
-
-            temp_train_dir = os.path.join(
-                round_dir,
-                "temp_train"
-            )
-
-            train_img_dir = os.path.join(
-                temp_train_dir,
-                "images"
-            )
-
-            train_lbl_dir = os.path.join(
-                temp_train_dir,
-                "labels"
-            )
-
-            yaml_path = os.path.join(
-                round_dir,
-                "dataset.yaml"
-            )
+            round_dir = os.path.join(fold_dir, f"round_{round_idx}")
+            temp_train_dir = os.path.join(round_dir, "temp_train")
+            train_img_dir = os.path.join(temp_train_dir, "images")
+            train_lbl_dir = os.path.join(temp_train_dir, "labels")
+            yaml_path = os.path.join(round_dir, "dataset.yaml")
 
             export_subset(
                 labeled_pool,
                 train_img_dir,
                 train_lbl_dir,
-                write_pseudo=True
+                write_pseudo=True,
             )
+            setup_yaml(yaml_path, train_img_dir, val_img_dir)
 
-            setup_yaml(
-                yaml_path,
-                train_img_dir,
-                val_img_dir
-            )
-
-            # 1. Model training.
+            # 1. Model training (re-initialized from COCO weights each round)
             model = YOLO("yolo11n.pt")
-
             model.train(
                 data=yaml_path,
-                epochs=EPOCHS_PER_ROUND,  # 20
-                patience=4,              # Stop after 4 epochs without relevant improvement.
+                epochs=EPOCHS_PER_ROUND,
+                patience=4,
                 imgsz=640,
-                batch=16,                # 8
+                batch=BATCH_SIZE,
                 device=0,
-                workers=2,               # 2
+                workers=2,
                 project=round_dir,
                 name="train_run",
-                verbose=False
+                verbose=False,
             )
 
-            # 2. Evaluation on the validation set.
+            # 2. Evaluation on the held-out validation fold
             best_weights = os.path.join(
-                round_dir,
-                "train_run",
-                "weights",
-                "best.pt"
+                round_dir, "train_run", "weights", "best.pt"
             )
-
             trained_model = YOLO(best_weights)
             metrics = trained_model.val(verbose=False)
 
-            # Individual round results logging.
-            results_log.append({
-                "initial_size": initial_size,
-                "fold": fold,
-                "round": round_idx,
-                "train_size": len(labeled_pool),
-                "unlabeled_left": len(unlabeled_pool),
-                "mAP@50": metrics.box.map50,
-                "mAP@50-95": metrics.box.map
-            })
-
-            pd.DataFrame(results_log).to_csv(
-                csv_exp_path,
-                index=False
+            results_log.append(
+                {
+                    "initial_size": initial_size,
+                    "fold": fold,
+                    "round": round_idx,
+                    "train_size": len(labeled_pool),
+                    "unlabeled_left": len(unlabeled_pool),
+                    "mAP@50": metrics.box.map50,
+                    "mAP@50-95": metrics.box.map,
+                }
             )
+            pd.DataFrame(results_log).to_csv(csv_exp_path, index=False)
 
-            # 3. Generate pseudo-labels if this is not the last
-            # round and unlabeled samples are still available.
-            if (
-                round_idx < MAX_ROUNDS - 1
-                and len(unlabeled_pool) > 0
-            ):
+            # 3. Pseudo-label generation and confidence filtering
+            if round_idx < MAX_ROUNDS - 1 and len(unlabeled_pool) > 0:
                 print(
-                    f"Generating pseudo-labels for "
-                    f"{len(unlabeled_pool)} images..."
+                    f"Generating pseudo-labels for {len(unlabeled_pool)} images..."
                 )
-
                 new_labels_count = 0
                 indexes_to_move = []
 
                 for idx, row in unlabeled_pool.iterrows():
                     results = trained_model.predict(
-                        row["image_path"],
-                        verbose=False
+                        row["image_path"], verbose=False
                     )[0]
-
                     boxes = results.boxes
 
                     if len(boxes) > 0:
-                        high_conf = boxes[
-                            boxes.conf >= CONF_THRESHOLD
-                        ]
-
+                        high_conf = boxes[boxes.conf >= CONF_THRESHOLD]
                         if len(high_conf) > 0:
                             pseudo_lines = [
                                 (
@@ -341,79 +246,54 @@ def run_single_experiment(
                                 )
                                 for box in high_conf
                             ]
-
-                            unlabeled_pool.at[
-                                idx,
-                                "pseudo_label"
-                            ] = "\n".join(pseudo_lines)
-
+                            unlabeled_pool.at[idx, "pseudo_label"] = "\n".join(
+                                pseudo_lines
+                            )
                             indexes_to_move.append(idx)
                             new_labels_count += 1
 
                 print(
-                    f"Approved images "
-                    f"(Conf >= {CONF_THRESHOLD}): "
-                    f"{new_labels_count}"
+                    f"Approved images (Conf >= {CONF_THRESHOLD}): {new_labels_count}"
                 )
 
                 if new_labels_count > 0:
-                    approved_df = (
-                        unlabeled_pool.loc[indexes_to_move]
-                        .copy()
-                    )
+                    approved_df = unlabeled_pool.loc[indexes_to_move].copy()
+                    labeled_pool = pd.concat(
+                        [labeled_pool, approved_df]
+                    ).reset_index(drop=True)
+                    unlabeled_pool = unlabeled_pool.drop(
+                        indexes_to_move
+                    ).reset_index(drop=True)
 
-                    labeled_pool = (
-                        pd.concat([labeled_pool, approved_df])
-                        .reset_index(drop=True)
-                    )
-
-                    unlabeled_pool = (
-                        unlabeled_pool.drop(indexes_to_move)
-                        .reset_index(drop=True)
-                    )
-
-            # 4. DISK CLEANUP: Remove temporary training image
-            # directories to save disk space.
+            # 4. Disk cleanup of temporary training images
             if os.path.exists(temp_train_dir):
                 shutil.rmtree(temp_train_dir)
 
             elapsed = time.time() - start_time
             avg_round_time = elapsed / rounds_executed
-
             print(
                 f"[Overall ETA Exp {initial_size}] "
                 f"Elapsed: {elapsed / 3600:.2f}h | "
-                f"Average per round: "
-                f"{avg_round_time / 60:.2f} min"
+                f"Average per round: {avg_round_time / 60:.2f} min"
             )
 
-        # Remove the temporary validation dataset after the fold ends.
         if os.path.exists(temp_val_dir):
             shutil.rmtree(temp_val_dir)
 
     return pd.DataFrame(results_log)
 
 
-def consolidate_results() -> None:
-    """
-    Consolidates experiment results into global and summary CSV files.
-
-    Args:
-        None.
-    """
+def consolidate_results(base_work_dir: str) -> None:
+    """Consolidates experiment results into global and summary CSV files."""
     print("\n=======================================================")
     print("   CONSOLIDATING FINAL RESULTS FOR THE PAPER")
     print("=======================================================\n")
 
     all_dfs = []
-
     for size in EXPERIMENT_SIZES:
         csv_path = os.path.join(
-            BASE_WORK_DIR,
-            f"exp_init_{size}",
-            f"results_init_{size}.csv"
+            base_work_dir, f"exp_init_{size}", f"results_init_{size}.csv"
         )
-
         if os.path.exists(csv_path):
             all_dfs.append(pd.read_csv(csv_path))
 
@@ -421,22 +301,11 @@ def consolidate_results() -> None:
         print("No results found for consolidation.")
         return
 
-    df_global = pd.concat(
-        all_dfs,
-        ignore_index=False
-    )
-
-    # Save the complete raw results log.
+    df_global = pd.concat(all_dfs, ignore_index=True)
     df_global.to_csv(
-        os.path.join(
-            BASE_WORK_DIR,
-            "overall_raw_results.csv"
-        ),
-        index=False
+        os.path.join(base_work_dir, "overall_raw_results.csv"), index=False
     )
 
-    # Generate the final aggregated table with Mean ± Standard
-    # Deviation by Initial Training Size and Round.
     summary = (
         df_global.groupby(["initial_size", "round"])
         .agg(
@@ -444,67 +313,40 @@ def consolidate_results() -> None:
             mean_mAP50=("mAP@50", "mean"),
             std_mAP50=("mAP@50", "std"),
             mean_mAP50_95=("mAP@50-95", "mean"),
-            std_mAP50_95=("mAP@50-95", "std")
+            std_mAP50_95=("mAP@50-95", "std"),
         )
         .reset_index()
     )
 
     summary["mAP@50 (Mean±SD)"] = summary.apply(
-        lambda row: (
-            f"{row['mean_mAP50']:.4f} ± "
-            f"{row['std_mAP50']:.4f}"
-        ),
-        axis=1
+        lambda row: f"{row['mean_mAP50']:.4f} ± {row['std_mAP50']:.4f}",
+        axis=1,
     )
-
     summary["mAP@50-95 (Mean±SD)"] = summary.apply(
-        lambda row: (
-            f"{row['mean_mAP50_95']:.4f} ± "
-            f"{row['std_mAP50_95']:.4f}"
-        ),
-        axis=1
+        lambda row: f"{row['mean_mAP50_95']:.4f} ± {row['std_mAP50_95']:.4f}",
+        axis=1,
     )
 
-    summary_path = os.path.join(
-        BASE_WORK_DIR,
-        "consolidated_paper_table.csv"
-    )
-
-    summary.to_csv(
-        summary_path,
-        index=False
-    )
-
-    print(
-        f"Paper-ready table saved to: {summary_path}"
-    )
+    summary_path = os.path.join(base_work_dir, "consolidated_paper_table.csv")
+    summary.to_csv(summary_path, index=False)
+    print(f"Paper-ready table saved to: {summary_path}")
 
 
 def main() -> None:
-    """
-    Executes all experiments and consolidates their results.
+    args = parse_args()
+    base_work_dir = str(args.work_dir)
+    os.makedirs(base_work_dir, exist_ok=True)
 
-    Args:
-        None.
-    """
-    df_all = pd.read_csv(METADATA_CSV)
-
-    df_all["image_path"] = (
-        df_all["image_path"]
-        .str.replace("D:", "C:", regex=False)
+    df_all = pd.read_csv(args.splits)
+    df_all["image_path"] = df_all["relative_image_path"].apply(
+        lambda rel: str(args.data_root / rel)
     )
 
     for size in EXPERIMENT_SIZES:
-        run_single_experiment(
-            size,
-            df_all
-        )
+        run_single_experiment(size, df_all, base_work_dir)
 
-    consolidate_results()
-
-    print(
-        "\n EXPERIMENT BATCH COMPLETED SUCCESSFULLY!"
-    )
+    consolidate_results(base_work_dir)
+    print("\nEXPERIMENT BATCH COMPLETED SUCCESSFULLY!")
 
 
 if __name__ == "__main__":
